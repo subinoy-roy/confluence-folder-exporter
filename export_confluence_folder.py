@@ -10,6 +10,7 @@ Usage:
     python export_confluence_folder.py --folder-id 640024606 --with-attachments
     python export_confluence_folder.py --folder-id 640024606 --with-attachments --file-types xlsx png
     python export_confluence_folder.py --folder-id 640024606 --format markdown
+    python export_confluence_folder.py --folder-id 640024606 --format word
 
 Authentication:
     Set environment variables (or use CLI flags):
@@ -31,7 +32,27 @@ from requests.auth import HTTPBasicAuth
 import dotenv
 dotenv.load_dotenv()
 
+# Windows consoles default to cp1252; page titles may contain non-Latin chars.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 PAGE_LIMIT = 50
+
+
+def _long_path(path: Path) -> Path:
+    """On Windows, prepend \\?\\ so paths beyond MAX_PATH (260 chars) work."""
+    if sys.platform != "win32":
+        return path
+    s = str(path.resolve())
+    return Path(s if s.startswith("\\\\?\\") else "\\\\?\\" + s)
+
+
+def _display_path(path: Path) -> Path:
+    """Strip \\?\\ prefix for human-readable display."""
+    s = str(path)
+    return Path(s[4:]) if s.startswith("\\\\?\\") else path
 
 
 def get_env(name: str, flag_value: str | None) -> str:
@@ -48,8 +69,23 @@ def extract_folder_id_from_url(url: str) -> str:
     return match.group(1)
 
 
-def safe_filename(title: str) -> str:
-    return re.sub(r'[\\/*?:"<>|]', "_", title)
+_WINDOWS_RESERVED = re.compile(
+    r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE
+)
+_MAX_SEGMENT = 80  # conservative limit per path segment on Windows
+
+
+def safe_filename(title: str, max_len: int = _MAX_SEGMENT) -> str:
+    """Return a Windows-safe filename segment derived from *title*."""
+    name = re.sub(r'[\\/*?:"<>|]', "_", title)
+    name = name.replace(" ", "_")
+    name = name.strip("._")  # Windows rejects trailing dots and spaces
+    if _WINDOWS_RESERVED.match(name):
+        name = "_" + name
+    # Truncate, keeping whole words where possible
+    if len(name) > max_len:
+        name = name[:max_len].rstrip(". ")
+    return name or "_"
 
 
 def build_page_dir(page: dict, folder_id: str, root_dir: Path) -> Path:
@@ -173,6 +209,17 @@ def fetch_page_html(base_url: str, auth: HTTPBasicAuth, page_id: str) -> str:
     return resp.json().get("body", {}).get("export_view", {}).get("value", "")
 
 
+def fetch_page_word(base_url: str, auth: HTTPBasicAuth, page_id: str) -> bytes:
+    """Return raw .doc bytes from Confluence's built-in Word export endpoint."""
+    resp = requests.get(
+        f"{base_url}/wiki/exportword",
+        auth=auth,
+        params={"pageId": page_id},
+    )
+    resp.raise_for_status()
+    return resp.content
+
+
 def fetch_page_markdown(base_url: str, auth: HTTPBasicAuth, page_id: str) -> str:
     """Return a plain-text approximation by stripping HTML tags from export view."""
     html = fetch_page_html(base_url, auth, page_id)
@@ -185,8 +232,8 @@ def fetch_page_markdown(base_url: str, auth: HTTPBasicAuth, page_id: str) -> str
 def save_page(base_url: str, auth: HTTPBasicAuth, page: dict, page_dir: Path, fmt: str) -> Path:
     page_id   = page["id"]
     title     = page["title"]
-    extension = "html" if fmt == "html" else "md"
-    dest_file = page_dir / f"{safe_filename(title)}.{extension}"
+    ext_map   = {"html": "html", "markdown": "md", "word": "doc"}
+    dest_file = page_dir / f"{safe_filename(title)}.{ext_map[fmt]}"
 
     page_dir.mkdir(parents=True, exist_ok=True)
 
@@ -196,10 +243,12 @@ def save_page(base_url: str, auth: HTTPBasicAuth, page: dict, page_dir: Path, fm
             f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
             f"<title>{title}</title></head><body>\n{content}\n</body></html>"
         )
-    else:
-        content = fetch_page_markdown(base_url, auth, page_id)
+        dest_file.write_text(content, encoding="utf-8")
+    elif fmt == "markdown":
+        dest_file.write_text(fetch_page_markdown(base_url, auth, page_id), encoding="utf-8")
+    else:  # word
+        dest_file.write_bytes(fetch_page_word(base_url, auth, page_id))
 
-    dest_file.write_text(content, encoding="utf-8")
     return dest_file
 
 
@@ -250,13 +299,21 @@ def list_attachments(base_url: str, auth: HTTPBasicAuth, page_id: str) -> list[d
     return attachments
 
 
+def safe_attachment_name(title: str) -> str:
+    """Like safe_filename but preserves the file extension when truncating."""
+    stem = Path(title).stem
+    suffix = Path(title).suffix  # e.g. ".xlsx"
+    safe_stem = safe_filename(stem, max_len=_MAX_SEGMENT - len(suffix))
+    return safe_stem + suffix
+
+
 def download_attachment(base_url: str, auth: HTTPBasicAuth, attachment: dict, dest_dir: Path) -> Path:
     title         = attachment["title"]
     download_path = attachment["_links"]["download"]
     download_url  = f"{base_url}/wiki{download_path}"
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_file = dest_dir / title
+    dest_file = dest_dir / safe_attachment_name(title)
 
     if dest_file.exists():
         stem, suffix, counter = dest_file.stem, dest_file.suffix, 1
@@ -279,7 +336,9 @@ def download_page_attachments(
     page: dict,
     page_dir: Path,
     extensions: set[str] | None,
-) -> None:
+    verbose: bool = False,
+) -> int:
+    """Download attachments for *page*. Returns count of saved files."""
     page_id    = page["id"]
     referenced = get_referenced_filenames(base_url, auth, page_id)
     all_atts   = list_attachments(base_url, auth, page_id)
@@ -289,16 +348,18 @@ def download_page_attachments(
         and (extensions is None or Path(a["title"]).suffix.lower() in extensions)
     ]
 
-    if not attachments:
-        return
-
+    saved_count = 0
     for att in attachments:
-        print(f"      Attachment: {att['title']} ... ", end="", flush=True)
+        if verbose:
+            print(f"      Attachment: {att['title']} ... ", end="", flush=True)
         try:
             saved = download_attachment(base_url, auth, att, page_dir)
-            print(f"saved to {saved}")
+            saved_count += 1
+            if verbose:
+                print(f"saved to {saved}")
         except requests.HTTPError as e:
-            print(f"FAILED ({e})")
+            print(f"\n  Attachment FAILED: {att['title']} ({e})")
+    return saved_count
 
 
 # ---------------------------------------------------------------------------
@@ -313,9 +374,10 @@ def main() -> None:
     parser.add_argument("--email",     metavar="EMAIL", help="Atlassian email (or CONFLUENCE_EMAIL)")
     parser.add_argument("--token",     metavar="TOKEN", help="Atlassian API token (or CONFLUENCE_API_TOKEN)")
     parser.add_argument("--output-dir", metavar="DIR", default=".", help="Output directory (default: current dir)")
-    parser.add_argument("--format",    choices=["html", "markdown"], default="html", help="Page save format (default: html)")
+    parser.add_argument("--format",    choices=["html", "markdown", "word"], default="html", help="Page save format (default: html)")
     parser.add_argument("--with-attachments", action="store_true", help="Also download visible attachments from each page")
     parser.add_argument("--file-types", nargs="+", metavar="EXT", help="Attachment file types to download, e.g. xlsx png (requires --with-attachments)")
+    parser.add_argument("--verbose", action="store_true", help="Print full paths and attachment details (default: progress only)")
     args = parser.parse_args()
 
     if not args.folder_id and not args.url:
@@ -325,36 +387,54 @@ def main() -> None:
     email    = get_env("CONFLUENCE_EMAIL", args.email)
     token    = get_env("CONFLUENCE_API_TOKEN", args.token)
     auth     = HTTPBasicAuth(email, token)
-    output   = Path(args.output_dir)
+    output   = _long_path(Path(args.output_dir))
 
     folder_id  = args.folder_id or extract_folder_id_from_url(args.url)
     extensions = {f".{e.lstrip('.')}" .lower() for e in args.file_types} if args.file_types else None
 
+    verbose = args.verbose
+
     print(f"Fetching pages in folder {folder_id} ...")
     pages = list_pages_in_folder(base_url, auth, folder_id)
-    print(f"Found {len(pages)} page(s).\n")
+    total = len(pages)
+    print(f"Found {total} page(s).\n")
 
     folder_dir = output / f"folder_{folder_id}"
 
     tree_file = write_folder_tree(pages, folder_dir)
-    print(f"Folder tree written to {tree_file}\n")
+    if verbose:
+        print(f"Folder tree written to {tree_file}\n")
 
+    width = len(str(total))
     for i, page in enumerate(pages, 1):
         title    = page["title"]
         page_dir = build_page_dir(page, folder_id, folder_dir)
-        print(f"[{i}/{len(pages)}] {title}")
-        print(f"  -> {page_dir.relative_to(output)}")
+
+        if verbose:
+            print(f"[{i:{width}}/{total}] {title}")
+            print(f"  -> {_display_path(page_dir).relative_to(_display_path(output))}")
+        else:
+            label = title if len(title) <= 60 else title[:57] + "..."
+            print(f"\r[{i:{width}}/{total}] {label:<60}", end="", flush=True)
+
         try:
             saved = save_page(base_url, auth, page, page_dir, args.format)
-            print(f"  Content saved to {saved}")
+            if verbose:
+                print(f"  Content saved to {saved}")
         except requests.HTTPError as e:
-            print(f"  Content FAILED ({e})")
+            print(f"\n  Content FAILED: {title} ({e})")
             continue
 
         if args.with_attachments:
-            download_page_attachments(base_url, auth, page, page_dir, extensions)
+            n = download_page_attachments(
+                base_url, auth, page, page_dir, extensions, verbose=verbose
+            )
+            if not verbose and n:
+                print(f" [{n} attachment{'s' if n != 1 else ''}]", end="", flush=True)
 
-    print("\nDone.")
+    if not verbose:
+        print()  # newline after the final \r line
+    print("Done.")
 
 
 if __name__ == "__main__":
