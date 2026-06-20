@@ -6,10 +6,10 @@ then counts how many times every status was entered after that point.
 
 Usage:
     python jira_status_tracker.py --jql "project = DM AND issuetype = Doc" \
-        --initial-status "2. CFG-Create DR Doc." --output results.xlsx
+        --initial-status "2. CFG-Create DR Doc." --reviewer "Reviewer Name" --output results.xlsx
 
     python jira_status_tracker.py --tickets DM-2052,DM-2053 \
-        --initial-status "2. CFG-Create DR Doc." --output results.xlsx
+        --initial-status "2. CFG-Create DR Doc." --reviewer "Reviewer Name" --output results.xlsx
 
 Auth: uses the existing .env file with:
     export CONFLUENCE_URL=https://your-site.atlassian.net
@@ -21,8 +21,9 @@ import argparse
 import os
 import sys
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+import re
 
 import requests
 from dotenv import load_dotenv
@@ -37,6 +38,15 @@ JIRA_EMAIL = os.getenv("CONFLUENCE_EMAIL", "")
 JIRA_API_TOKEN = os.getenv("CONFLUENCE_API_TOKEN", "")
 
 MODULE_FIELD = "customfield_11402"
+CONFLUENCE_DR_DOC_FIELD = "customfield_12062"
+
+COMMENT_WINDOW_MINUTES = 15  # ±window around a transition timestamp for comment counting
+
+# Statuses where red coloring and comment counts apply (for the reviewer)
+COMMENT_COUNT_STATUSES = {
+    "5. CFG-Revising from TMA feedback",
+    "2. CFG-Create DR Doc.",
+}
 
 REVISION_STATUSES = {
     "5. CFG-Revising from TMA feedback",
@@ -45,6 +55,12 @@ REVISION_STATUSES = {
     "1. CFG-Drafting",
     "7. CFG-Revising from TMT feedback",
 }
+
+
+def parse_iso(ts: str) -> datetime:
+    """Parse an ISO timestamp into a timezone-aware datetime (handles Z, +HHMM, and +HH:MM offsets)."""
+    ts = ts.replace('Z', '+00:00')
+    return datetime.fromisoformat(re.sub(r'([+-])(\d{2})(\d{2})$', r'\1\2:\3', ts))
 
 
 def get_auth():
@@ -63,7 +79,7 @@ def fetch_tickets_via_jql(jql: str) -> list[dict]:
     while True:
         body = {
             "jql": jql,
-            "fields": ["summary", MODULE_FIELD],
+            "fields": ["summary", MODULE_FIELD, CONFLUENCE_DR_DOC_FIELD],
             "maxResults": 100,
         }
         if next_page_token:
@@ -83,12 +99,67 @@ def fetch_tickets_via_jql(jql: str) -> list[dict]:
                 "key": issue["key"],
                 "summary": issue["fields"].get("summary", ""),
                 "module": module_raw.get("value", "") if isinstance(module_raw, dict) else "",
+                "confluence_page": issue["fields"].get(CONFLUENCE_DR_DOC_FIELD) or "",
             })
         next_page_token = data.get("nextPageToken")
         if not issues or not next_page_token:
             break
 
     return tickets
+
+
+def fetch_confluence_page_comments(confluence_page_url: str, reviewer: str) -> list[str]:
+    """
+    Return sorted list of ISO timestamps for comments made by reviewer
+    on the Confluence DR Doc page linked to the ticket.
+    Fetches both global (footer) and inline comments and deduplicates by ID.
+    Returns empty list if no page URL is set.
+    """
+    if not confluence_page_url:
+        return []
+
+    # Try direct page ID from URL (handles /pages/{id}/... and /pages/edit-v2/{id})
+    # then fall back to following a redirect for short URLs (/wiki/x/...)
+    match = re.search(r'/pages/(?:edit-v2/)?(\d+)', confluence_page_url)
+    if not match:
+        try:
+            r = requests.get(confluence_page_url, auth=get_auth(), allow_redirects=True)
+            match = re.search(r'/pages/(\d+)', r.url)
+        except Exception:
+            pass
+    if not match:
+        return []
+    page_id = match.group(1)
+
+    auth = get_auth()
+    seen_ids: set[str] = set()
+    timestamps = []
+
+    for comment_type in ("global", "inline"):
+        start = 0
+        limit = 100
+        while True:
+            resp = requests.get(
+                f"{JIRA_URL}/wiki/rest/api/content/{page_id}/child/comment",
+                auth=auth,
+                params={"expand": "version", "start": start, "limit": limit, "type": comment_type},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            batch = data.get("results", [])
+            for c in batch:
+                cid = c.get("id", "")
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                author = c.get("version", {}).get("by", {}).get("displayName", "")
+                if author.lower() == reviewer.lower():
+                    timestamps.append(c["version"]["when"])
+            start += len(batch)
+            if start >= data.get("size", 0) or not batch:
+                break
+
+    return sorted(timestamps)
 
 
 def fetch_changelog(ticket_key: str) -> list[dict]:
@@ -133,9 +204,13 @@ def collect_transitions_after_initial(histories: list[dict], initial_status: str
                 if to_status == initial_status:
                     tracking = True
             if tracking:
-                raw_date = history["created"][:10]
                 author = history.get("author", {}).get("displayName", "")
-                transitions.append({"status": to_status, "date": raw_date, "author": author})
+                transitions.append({
+                    "status": to_status,
+                    "date": history["created"][:10],
+                    "timestamp": history["created"],
+                    "author": author,
+                })
 
     return transitions
 
@@ -166,7 +241,7 @@ def count_statuses_after_initial(histories: list[dict], initial_status: str) -> 
     return tracking, dict(counts)
 
 
-def write_excel(results: list[dict], initial_status: str, output_path: str):
+def write_excel(results: list[dict], initial_status: str, reviewer: str, output_path: str):
     """Write results to an Excel file."""
     # Collect all unique statuses across all tickets (preserving first-seen order)
     all_statuses: list[str] = []
@@ -253,6 +328,8 @@ def write_excel(results: list[dict], initial_status: str, output_path: str):
     orange_font = Font(bold=True, color="000000")
     pink_fill = PatternFill("solid", fgColor="FF69B4")
     pink_font = Font(bold=True, color="000000")
+    grey_fill = PatternFill("solid", fgColor="D9D9D9")
+    default_font = Font(bold=False, color="000000")
 
     # Status-based color map: status name -> (fill, font)
     status_colors = {
@@ -281,11 +358,27 @@ def write_excel(results: list[dict], initial_status: str, output_path: str):
         ws2.cell(row=row_idx, column=4, value=row.get("module", "") or "")
 
         seen_tma_pending = False
+        prev_cumulative = 0
+        reviewer_comments = row.get("reviewer_comments", [])
         for col_offset, transition in enumerate(row["transitions"]):
+            is_red_cell = (
+                transition["author"].lower() == reviewer.lower()
+                and transition["status"] in COMMENT_COUNT_STATUSES
+            )
+
+            cell_lines = [transition["status"], transition["date"], transition["author"]]
+
+            if is_red_cell:
+                window_end = parse_iso(transition["timestamp"]) + timedelta(minutes=COMMENT_WINDOW_MINUTES)
+                cumulative = sum(1 for ts in reviewer_comments if parse_iso(ts) <= window_end)
+                new_count = cumulative - prev_cumulative
+                cell_lines.append(f"Comments: {cumulative} | New: {new_count}")
+                prev_cumulative = cumulative
+
             cell = ws2.cell(
                 row=row_idx,
                 column=5 + col_offset,
-                value=f"{transition['status']}\n{transition['date']}\n{transition['author']}",
+                value="\n".join(cell_lines),
             )
             cell.alignment = Alignment(wrap_text=True, horizontal="center", vertical="top")
             if transition["status"] == "3. TMA-Pending review" and not seen_tma_pending:
@@ -294,15 +387,15 @@ def write_excel(results: list[dict], initial_status: str, output_path: str):
                 cell.font = pink_font
             elif transition["status"] in status_colors:
                 cell.fill, cell.font = status_colors[transition["status"]]
-            elif transition["author"].lower() == "piyawat" and transition["status"] in (
-                "5. CFG-Revising from TMA feedback",
-                "2. CFG-Create DR Doc.",
-            ):
+            elif is_red_cell:
                 cell.fill = red_fill
                 cell.font = red_font
-            elif transition["author"].lower() == "piyawat" and transition["status"] == "6. TMT-Ready to review":
+            elif transition["author"].lower() == reviewer.lower() and transition["status"] == "6. TMT-Ready to review":
                 cell.fill = orange_fill
                 cell.font = orange_font
+            else:
+                cell.fill = grey_fill
+                cell.font = default_font
 
     # Column widths for sheet 2
     ws2.column_dimensions["A"].width = 14
@@ -325,6 +418,7 @@ def main():
     source.add_argument("--jql", help="JQL query to fetch tickets automatically.")
     source.add_argument("--tickets", help="Comma-separated list of ticket keys (e.g. DM-2052,DM-2053).")
     parser.add_argument("--initial-status", required=True, help="The status name to start counting from.")
+    parser.add_argument("--reviewer", required=True, help="Display name of the reviewer to track (e.g. 'Reviewer Name').")
     parser.add_argument("--output", default="status_transitions.xlsx", help="Output Excel file path.")
     args = parser.parse_args()
 
@@ -334,7 +428,7 @@ def main():
     # Resolve ticket list
     if args.tickets:
         keys = [k.strip() for k in args.tickets.split(",") if k.strip()]
-        tickets = [{"key": k, "summary": "", "module": ""} for k in keys]
+        tickets = [{"key": k, "summary": "", "module": "", "confluence_page": ""} for k in keys]
         auth = get_auth()
         print(f"Fetching summaries for {len(tickets)} ticket(s)...")
         for t in tickets:
@@ -342,13 +436,14 @@ def main():
                 resp = requests.get(
                     f"{JIRA_URL}/rest/api/3/issue/{t['key']}",
                     auth=auth,
-                    params={"fields": f"summary,{MODULE_FIELD}"},
+                    params={"fields": f"summary,{MODULE_FIELD},{CONFLUENCE_DR_DOC_FIELD}"},
                 )
                 resp.raise_for_status()
                 fields = resp.json()["fields"]
                 t["summary"] = fields.get("summary", "")
                 module_raw = fields.get(MODULE_FIELD)
                 t["module"] = module_raw.get("value", "") if isinstance(module_raw, dict) else ""
+                t["confluence_page"] = fields.get(CONFLUENCE_DR_DOC_FIELD) or ""
             except requests.HTTPError as e:
                 print(f"  Warning: could not fetch {t['key']}: {e}")
     else:
@@ -384,6 +479,7 @@ def main():
                 for s in REVISION_STATUSES
             )
 
+            reviewer_comments = fetch_confluence_page_comments(ticket.get("confluence_page", ""), args.reviewer)
             results.append({
                 "key": key,
                 "summary": ticket["summary"],
@@ -393,6 +489,7 @@ def main():
                 "found": found,
                 "counts": counts,
                 "transitions": transitions,
+                "reviewer_comments": reviewer_comments,
             })
             if not found:
                 print(f"  Warning: initial status '{args.initial_status}' never reached in {key}")
@@ -407,13 +504,14 @@ def main():
                 "found": False,
                 "counts": {},
                 "transitions": [],
+                "reviewer_comments": [],
             })
 
     # Insert datetime suffix before the file extension
     p = Path(args.output)
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
     output_path = str(p.with_stem(f"{p.stem}_{timestamp}"))
-    write_excel(results, args.initial_status, output_path)
+    write_excel(results, args.initial_status, args.reviewer, output_path)
 
     # Print summary to console
     print(f"\n{'Ticket':<12} {'Found':<8} Status counts")

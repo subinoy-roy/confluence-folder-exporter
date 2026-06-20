@@ -29,13 +29,15 @@ from xml.etree import ElementTree
 import requests
 from requests.auth import HTTPBasicAuth
 
+import io
+
 import dotenv
 dotenv.load_dotenv()
 
 # Windows consoles default to cp1252; page titles may contain non-Latin chars.
-if hasattr(sys.stdout, "reconfigure"):
+if isinstance(sys.stdout, io.TextIOWrapper):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if hasattr(sys.stderr, "reconfigure"):
+if isinstance(sys.stderr, io.TextIOWrapper):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 PAGE_LIMIT = 50
