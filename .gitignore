@@ -1,3 +1,5 @@
 folder*/
 .env
 .venv
+report/
+__pycache__/
