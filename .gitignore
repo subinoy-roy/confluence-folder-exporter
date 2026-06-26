@@ -3,3 +3,4 @@ folder*/
 .venv
 report/
 __pycache__/
+.serena
