@@ -31,14 +31,14 @@ def get_env(name: str, flag_value: str | None) -> str:
     return value
 
 
-def get_attachments(base_url: str, auth: HTTPBasicAuth, issue_key: str) -> list[dict]:
+def get_issue_fields(base_url: str, auth: HTTPBasicAuth, issue_key: str) -> dict:
     resp = requests.get(
         f"{base_url}/rest/api/3/issue/{issue_key}",
         auth=auth,
-        params={"fields": "attachment"},
+        params={"fields": "summary,attachment"},
     )
     resp.raise_for_status()
-    return resp.json()["fields"].get("attachment", [])
+    return resp.json()["fields"]
 
 
 def download_attachment(auth: HTTPBasicAuth, attachment: dict, dest_dir: Path) -> Path:
@@ -62,24 +62,16 @@ def download_attachment(auth: HTTPBasicAuth, attachment: dict, dest_dir: Path) -
     return dest_file
 
 
-def process_issue(base_url: str, auth: HTTPBasicAuth, issue_key: str, output_dir: Path) -> None:
-    attachments = get_attachments(base_url, auth, issue_key)
-    print(f"\nIssue: {issue_key}")
+def process_issue(base_url: str, auth: HTTPBasicAuth, issue_key: str, output_dir: Path, index: int, total: int) -> None:
+    fields = get_issue_fields(base_url, auth, issue_key)
+    print(f"{index}/{total}  {issue_key} - {fields.get('summary', '')}")
 
-    if not attachments:
-        print("  No attachments found on this issue.")
-        return
-
-    print(f"  Found {len(attachments)} attachment(s).")
     issue_dir = output_dir / issue_key
-
-    for att in attachments:
-        print(f"  Downloading: {att['filename']} ... ", end="", flush=True)
+    for att in fields.get("attachment", []):
         try:
-            saved_path = download_attachment(auth, att, issue_dir)
-            print(f"saved to {saved_path}")
+            download_attachment(auth, att, issue_dir)
         except requests.HTTPError as e:
-            print(f"FAILED ({e})")
+            print(f"  FAILED: {att['filename']} ({e})")
 
 
 def main() -> None:
@@ -97,10 +89,9 @@ def main() -> None:
     auth = HTTPBasicAuth(email, token)
     output = Path(args.output_dir)
 
-    for key in args.issue_keys:
-        process_issue(base_url, auth, key, output)
-
-    print("\nDone.")
+    total = len(args.issue_keys)
+    for index, key in enumerate(args.issue_keys, start=1):
+        process_issue(base_url, auth, key, output, index, total)
 
 
 if __name__ == "__main__":
